@@ -9,6 +9,13 @@ spec:
   name: kiali-ossm
   source: redhat-operators
   sourceNamespace: openshift-marketplace
+  config:
+    env:
+      # Without this, newer kiali-operator builds default to only watching
+      # Kiali/OSSMConsole CRs in openshift-operators and silently refuse to
+      # reconcile the CR installed in istio-system by this quickstart.
+      - name: KIALI_CR_ALLOWED_NAMESPACES
+        value: "**"
 ---
 apiVersion: operators.coreos.com/v1alpha1
 kind: Subscription
