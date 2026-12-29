@@ -48,7 +48,9 @@ spec:
              mountPath: "/storage"
      containers:
        - name: minio
-         image: minio/minio
+         # Docker Hub removed the minio/minio repository entirely in Sept 2026;
+         # Chainguard's image is the maintained, publicly-pullable replacement.
+         image: cgr.dev/chainguard/minio:latest
          args:
            - server
            - /storage
