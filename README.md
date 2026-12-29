@@ -503,6 +503,17 @@ curl -s http://$GATEWAY/hello-service | jq
 KIALI_HOST=$(oc get route kiali -n istio-system -o=jsonpath='{.spec.host}')
 echo "https://${KIALI_HOST}"
 ```
+
+### Run the diagnostic script
+
+`./scripts/doctor.sh` is a general-purpose OSSM3 diagnostic tool — it isn't tied to this demo's specific resource names. It discovers whatever `Istio`/`IstioCNI`/`ZTunnel` control planes exist on the cluster (any name/namespace, sidecar or ambient, including multiple revisions mid canary-upgrade), finds mesh-member namespaces by label, checks Gateways, and treats Kiali/Tempo/OpenTelemetry as optional add-ons it only checks if their CRDs are present. It also validates proxy sync status and (if `istioctl` is installed) runs `istioctl analyze`.
+
+```bash
+./scripts/doctor.sh
+```
+
+It prints a pass/warn/fail report and saves a support bundle (describe/logs for anything failing) under `./doctor-reports/`. If `istioctl` isn't installed locally, config analysis and proxy-status fall back to the istiod debug API directly, with a pointer to the in-cluster `ConsoleCLIDownload` (available from OSSM 3.5+) or the Red Hat OSSM docs for installing it.
+
 You can check all namespaces that all pods running correctly:
 ```bash
 oc get pods -n tracing-system
