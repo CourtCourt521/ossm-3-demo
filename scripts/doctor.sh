@@ -3,18 +3,62 @@
 # doctor.sh - diagnoses any OSSM3 (sail-operator based Istio) install on the
 # current cluster, sidecar or ambient, regardless of CR names/namespaces used.
 # It discovers what's installed rather than assuming this repo's demo layout.
+# Covers control-plane health plus service discovery (istiod/webhooks),
+# secret mounting (CA certs, volume mounts), and network (NetworkPolicy,
+# mTLS, DNS) troubleshooting categories.
 #
-# Usage: ./scripts/doctor.sh
+# Usage: ./scripts/doctor.sh [--only <cat1,cat2,...>]
+#   Categories (skippable leaf sections; core control-plane checks always
+#   run): service-discovery secrets network gateways observability
+#   proxy-sync config-analysis
 #
 # Produces a colored pass/warn/fail report on stdout, and saves a support
 # bundle (plain-text report + describe/logs for anything failing) under
-# ./doctor-reports/<timestamp>/.
+# ./doctor-reports/<timestamp>/. Warnings/failures with an actionable next
+# step print a "-> " hint with the suggested command — these are printed
+# only, never executed by the script.
 
 NC='\033[0m'          # Text Reset
 BGreen='\033[1;32m'   # Green
 BYellow='\033[1;33m'  # Yellow
 BRed='\033[1;31m'     # Red
 BBlue='\033[1;34m'    # Blue
+
+VALID_CATEGORIES="service-discovery secrets network gateways observability proxy-sync config-analysis"
+declare -a ONLY_CATEGORIES=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --only)
+            IFS=',' read -ra ONLY_CATEGORIES <<< "$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--only <cat1,cat2,...>]"
+            echo "Categories (skippable leaf sections; core control-plane checks always run): ${VALID_CATEGORIES}"
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1"
+            echo "Usage: $0 [--only <cat1,cat2,...>]"
+            exit 2
+            ;;
+    esac
+done
+for c in "${ONLY_CATEGORIES[@]}"; do
+    if [[ " $VALID_CATEGORIES " != *" $c "* ]]; then
+        echo "Unknown category '$c'. Valid categories: ${VALID_CATEGORIES}"
+        exit 2
+    fi
+done
+# Returns success if no --only filter was given, or if $1 is one of the requested categories.
+category_enabled() {
+    [ ${#ONLY_CATEGORIES[@]} -eq 0 ] && return 0
+    local c
+    for c in "${ONLY_CATEGORIES[@]}"; do
+        [ "$c" == "$1" ] && return 0
+    done
+    return 1
+}
 
 for bin in oc jq; do
     if ! command -v "$bin" >/dev/null 2>&1; then
@@ -42,6 +86,7 @@ pass() { echo -e "${BGreen}[PASS]${NC} $1"; echo "[PASS] $1" >> "$REPORT_FILE"; 
 warn() { echo -e "${BYellow}[WARN]${NC} $1"; echo "[WARN] $1" >> "$REPORT_FILE"; WARN_COUNT=$((WARN_COUNT+1)); }
 fail() { echo -e "${BRed}[FAIL]${NC} $1"; echo "[FAIL] $1" >> "$REPORT_FILE"; FAIL_COUNT=$((FAIL_COUNT+1)); }
 info() { echo -e "${BBlue}[INFO]${NC} $1"; echo "[INFO] $1" >> "$REPORT_FILE"; }
+hint() { echo -e "   ${BBlue}->${NC} $1"; echo "   -> $1" >> "$REPORT_FILE"; }
 section() { echo -e "\n${BBlue}== $1 ==${NC}"; echo -e "\n== $1 ==" >> "$REPORT_FILE"; }
 
 # Reads a status condition's value out of a JSON object already in hand.
@@ -95,7 +140,7 @@ check_daemonsets_by_label() {
     local label="$1" selector="$2" ns="$3"
     local json count
     json=$(oc get daemonset -n "$ns" -l "$selector" -o json 2>/dev/null)
-    count=$(echo "${json:-{}}" | jq '.items | length' 2>/dev/null)
+    count=$(echo "${json:-"{}"}" | jq '.items | length' 2>/dev/null)
     if [ "${count:-0}" -eq 0 ]; then
         fail "${label} — no daemonset matching '${selector}' found in namespace ${ns}"
         return
@@ -127,17 +172,19 @@ check_pods_ready() {
         warn "No pods found in namespace '${ns}'"
         return
     fi
-    local bad=0 name phase ready_containers total_containers has_proxy
-    while IFS=$'\t' read -r name phase ready_containers total_containers has_proxy; do
+    local bad=0 name phase ready_containers total_containers has_proxy net_init_name net_init_reason net_init_exit
+    while IFS=$'\t' read -r name phase ready_containers total_containers has_proxy net_init_name net_init_reason net_init_exit; do
         if [ "$phase" != "Running" ] && [ "$phase" != "Succeeded" ]; then
             fail "Pod ${ns}/${name} phase is ${phase}"
             collect_pod_diagnostics "$name" "$ns"
+            [ -n "$net_init_name" ] && hint "Likely cause: init container '${net_init_name}' (CNI/iptables traffic redirection setup) did not complete (reason=${net_init_reason:-unknown}, exitCode=${net_init_exit:-n/a}). Check: oc logs ${name} -n ${ns} -c ${net_init_name} ; oc get pods -l k8s-app=istio-cni-node -A"
             bad=1
             continue
         fi
         if [ "$ready_containers" != "$total_containers" ]; then
             fail "Pod ${ns}/${name} is not fully ready (${ready_containers}/${total_containers})"
             collect_pod_diagnostics "$name" "$ns"
+            [ -n "$net_init_name" ] && hint "Likely cause: init container '${net_init_name}' (CNI/iptables traffic redirection setup) did not complete (reason=${net_init_reason:-unknown}, exitCode=${net_init_exit:-n/a}). Check: oc logs ${name} -n ${ns} -c ${net_init_name} ; oc get pods -l k8s-app=istio-cni-node -A"
             bad=1
             continue
         fi
@@ -152,7 +199,15 @@ check_pods_ready() {
         | (($sidecar_statuses | map(select(.ready==true)) | length)) as $sidecar_ready
         | (($p.spec.containers | length) + ($sidecars | length)) as $total
         | ((($p.spec.containers // []) + ($p.spec.initContainers // [])) | map(.name) | index("istio-proxy") != null) as $has_proxy
-        | [$p.metadata.name, $p.status.phase, ($main_ready + $sidecar_ready), $total, $has_proxy] | @tsv')
+        | (($p.status.initContainerStatuses // []) | map(select(.name=="istio-init" or .name=="istio-validation"))) as $netinits
+        | ($netinits | map(select(
+              (.state.terminated != null and (.state.terminated.exitCode // 0) != 0)
+              or (.state.waiting != null and (.state.waiting.reason // "") != "PodInitializing")
+          ))) as $netinits_bad
+        | ($netinits_bad[0].name // "") as $bad_net_name
+        | ($netinits_bad[0].state.terminated.reason // $netinits_bad[0].state.waiting.reason // "") as $bad_net_reason
+        | ($netinits_bad[0].state.terminated.exitCode // "") as $bad_net_exit
+        | [$p.metadata.name, $p.status.phase, ($main_ready + $sidecar_ready), $total, $has_proxy, $bad_net_name, $bad_net_reason, $bad_net_exit] | @tsv')
     if [ "$bad" -eq 0 ]; then
         pass "All pods in namespace '${ns}' are Running/Ready (${total} pod(s))"
     fi
@@ -170,6 +225,9 @@ echo "Report and support bundle will be saved to: ${OUT_DIR}"
 } > "$REPORT_FILE"
 
 section "Prerequisites"
+if [ ${#ONLY_CATEGORIES[@]} -gt 0 ]; then
+    info "Running only categories: ${ONLY_CATEGORIES[*]} (core control-plane checks always run)"
+fi
 if oc get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1; then
     pass "Kubernetes Gateway API CRDs are installed"
 else
@@ -178,9 +236,10 @@ fi
 
 section "Control plane discovery"
 ISTIO_JSON=$(oc get istios.sailoperator.io -o json 2>/dev/null)
-ISTIO_COUNT=$(echo "${ISTIO_JSON:-{}}" | jq '.items | length' 2>/dev/null)
+ISTIO_COUNT=$(echo "${ISTIO_JSON:-"{}"}" | jq '.items | length' 2>/dev/null)
 declare -a CONTROL_NAMESPACES=()
 declare -a REVISION_NAMES=()
+declare -a ISTIO_CR_NAMESPACES=()
 if [ -z "$ISTIO_JSON" ] || [ "${ISTIO_COUNT:-0}" -eq 0 ]; then
     fail "No Istio control plane (istios.sailoperator.io) found on this cluster — is OSSM3 installed?"
 else
@@ -200,9 +259,10 @@ else
         fi
         REVISION_NAMES+=("$name")
         CONTROL_NAMESPACES+=("$ns")
+        ISTIO_CR_NAMESPACES+=("$ns")
 
         DEPLOY_JSON=$(oc get deployment -n "$ns" -l app=istiod -o json 2>/dev/null)
-        DEPLOY_COUNT=$(echo "${DEPLOY_JSON:-{}}" | jq '.items | length' 2>/dev/null)
+        DEPLOY_COUNT=$(echo "${DEPLOY_JSON:-"{}"}" | jq '.items | length' 2>/dev/null)
         if [ "${DEPLOY_COUNT:-0}" -eq 0 ]; then
             fail "No istiod deployment found in namespace ${ns} for Istio '${name}'"
         else
@@ -217,7 +277,7 @@ fi
 
 section "CNI"
 CNI_JSON=$(oc get istiocnis.sailoperator.io -o json 2>/dev/null)
-CNI_COUNT=$(echo "${CNI_JSON:-{}}" | jq '.items | length' 2>/dev/null)
+CNI_COUNT=$(echo "${CNI_JSON:-"{}"}" | jq '.items | length' 2>/dev/null)
 if [ "${CNI_COUNT:-0}" -eq 0 ]; then
     fail "No IstioCNI resource found — the CNI plugin may not be installed"
 else
@@ -239,7 +299,7 @@ fi
 
 section "Ambient dataplane (ZTunnel)"
 ZTUNNEL_JSON=$(oc get ztunnels.sailoperator.io -o json 2>/dev/null)
-ZTUNNEL_COUNT=$(echo "${ZTUNNEL_JSON:-{}}" | jq '.items | length' 2>/dev/null)
+ZTUNNEL_COUNT=$(echo "${ZTUNNEL_JSON:-"{}"}" | jq '.items | length' 2>/dev/null)
 if [ "${ZTUNNEL_COUNT:-0}" -eq 0 ]; then
     info "No ZTunnel resource found (expected if every mesh instance here uses sidecar mode)"
 else
@@ -303,10 +363,217 @@ fi
 
 section "Control plane pods"
 mapfile -t UNIQUE_CONTROL_NS < <(dedup_array "${CONTROL_NAMESPACES[@]}")
+mapfile -t UNIQUE_ISTIO_NS < <(dedup_array "${ISTIO_CR_NAMESPACES[@]}")
 for ns in "${UNIQUE_CONTROL_NS[@]}"; do
     check_pods_ready "$ns"
 done
 
+CONTROL_NS_JSON=$(printf '%s\n' "${UNIQUE_CONTROL_NS[@]}" | jq -R -s -c 'split("\n") | map(select(length>0))')
+mapfile -t ALL_MESH_NS < <(dedup_array "${UNIQUE_CONTROL_NS[@]}" "${SIDECAR_NS[@]}" "${AMBIENT_NS[@]}")
+
+if category_enabled "service-discovery"; then
+section "Service Discovery"
+for ns in "${UNIQUE_ISTIO_NS[@]}"; do
+    SVC_JSON=$(oc get svc -n "$ns" -l app=istiod -o json 2>/dev/null)
+    mapfile -t SVC_ITEMS < <(echo "${SVC_JSON:-"{}"}" | jq -c '.items[]?')
+    if [ ${#SVC_ITEMS[@]} -eq 0 ]; then
+        warn "No istiod Service found in namespace ${ns}"
+        continue
+    fi
+    for s in "${SVC_ITEMS[@]}"; do
+        sname=$(echo "$s" | jq -r '.metadata.name')
+        EP_JSON=$(oc get endpoints "$sname" -n "$ns" -o json 2>/dev/null)
+        ready=$(echo "${EP_JSON:-"{}"}" | jq '[.subsets[]?.addresses[]?] | length' 2>/dev/null)
+        if [ "${ready:-0}" -gt 0 ]; then
+            pass "istiod Service discovery: ${ns}/${sname} has ${ready} ready endpoint(s)"
+        else
+            fail "istiod Service discovery: ${ns}/${sname} has no ready endpoints — istiod is unreachable for sidecar injection, xDS, and webhook callbacks"
+            hint "oc get pods -n ${ns} -l app=istiod -o wide ; oc logs -n ${ns} deploy/istiod --tail=100"
+            collect_describe service "$sname" "$ns"
+        fi
+    done
+done
+
+WEBHOOK_FOUND=0
+for kind in mutatingwebhookconfigurations validatingwebhookconfigurations; do
+    WH_JSON=$(oc get "$kind" -o json 2>/dev/null)
+    [ -z "$WH_JSON" ] && continue
+    mapfile -t WH_ITEMS < <(echo "$WH_JSON" | jq -c --argjson ns "$CONTROL_NS_JSON" \
+        '.items[] | select([.webhooks[]?.clientConfig.service.namespace] | any(. as $n | $ns | index($n) != null))')
+    for item in "${WH_ITEMS[@]}"; do
+        WEBHOOK_FOUND=1
+        cfgname=$(echo "$item" | jq -r '.metadata.name')
+        mapfile -t WH_ENTRIES < <(echo "$item" | jq -c '.webhooks[]')
+        idx=0
+        for wh in "${WH_ENTRIES[@]}"; do
+            whname=$(echo "$wh" | jq -r '.name')
+            svc_ns=$(echo "$wh" | jq -r '.clientConfig.service.namespace // ""')
+            svc_name=$(echo "$wh" | jq -r '.clientConfig.service.name // ""')
+            fp=$(echo "$wh" | jq -r '.failurePolicy // "Fail"')
+            cabundle=$(echo "$wh" | jq -r '.clientConfig.caBundle // ""')
+            if [ -z "$svc_ns" ] || [ -z "$svc_name" ]; then
+                idx=$((idx+1))
+                continue
+            fi
+
+            EP_JSON=$(oc get endpoints "$svc_name" -n "$svc_ns" -o json 2>/dev/null)
+            ready=$(echo "${EP_JSON:-"{}"}" | jq '[.subsets[]?.addresses[]?] | length' 2>/dev/null)
+
+            if [ -z "$cabundle" ]; then
+                warn "Webhook ${kind}/${cfgname} entry '${whname}' has an empty caBundle — TLS verification of this webhook callback will fail"
+                hint "oc get ${kind} ${cfgname} -o jsonpath='{.webhooks[${idx}].clientConfig.caBundle}'; if persistently empty, restart istiod so the operator re-populates it: oc rollout restart deployment/istiod -n ${svc_ns}"
+            fi
+
+            if [ "${ready:-0}" -eq 0 ]; then
+                if [ "$fp" == "Fail" ]; then
+                    fail "Webhook ${kind}/${cfgname} entry '${whname}' targets Service ${svc_ns}/${svc_name} with no ready endpoints and failurePolicy=Fail — pod admission in scope of this webhook is being rejected cluster-wide right now"
+                    hint "Restore istiod first: oc get pods -n ${svc_ns} -l app=istiod ; oc describe deploy/istiod -n ${svc_ns}. Temporary stopgap to unblock admission while istiod recovers (new pods will run WITHOUT sidecars/validation until reverted): oc patch ${kind} ${cfgname} --type=json -p='[{\"op\":\"replace\",\"path\":\"/webhooks/${idx}/failurePolicy\",\"value\":\"Ignore\"}]'"
+                    collect_describe "$kind" "$cfgname" ""
+                else
+                    warn "Webhook ${kind}/${cfgname} entry '${whname}' targets Service ${svc_ns}/${svc_name} with no ready endpoints (failurePolicy=Ignore, so admission isn't blocked, but injection/validation is being silently skipped)"
+                    hint "oc get pods -n ${svc_ns} -l app=istiod"
+                fi
+            else
+                pass "Webhook ${kind}/${cfgname} entry '${whname}' -> Service ${svc_ns}/${svc_name} has ${ready} ready endpoint(s), caBundle present"
+            fi
+            idx=$((idx+1))
+        done
+    done
+done
+if [ "$WEBHOOK_FOUND" -eq 0 ]; then
+    info "No mutating/validating webhook configurations found targeting known control-plane namespaces (${UNIQUE_CONTROL_NS[*]:-none}) — skipping webhook checks"
+fi
+fi
+
+if category_enabled "secrets"; then
+section "Secret Mounting & Certificates"
+HAVE_OPENSSL=0
+command -v openssl >/dev/null 2>&1 && HAVE_OPENSSL=1
+if [ "$HAVE_OPENSSL" -eq 0 ]; then
+    info "openssl not found locally — skipping root CA expiry checks (ConfigMap presence is still checked)"
+fi
+
+for ns in "${UNIQUE_ISTIO_NS[@]}"; do
+    if oc get secret istio-ca-secret -n "$ns" >/dev/null 2>&1; then
+        info "Found self-signed CA secret 'istio-ca-secret' in namespace ${ns} (Istio is managing its own root CA)"
+    elif oc get secret cacerts -n "$ns" >/dev/null 2>&1; then
+        info "Found custom CA secret 'cacerts' in namespace ${ns} (using a custom/intermediate CA instead of self-signed)"
+    else
+        warn "Neither 'istio-ca-secret' nor 'cacerts' found in namespace ${ns} — Istio normally relies on one of these for CA material"
+        hint "oc get secret -n ${ns} | grep -i ca"
+    fi
+done
+
+for ns in "${ALL_MESH_NS[@]}"; do
+    CM_JSON=$(oc get cm istio-ca-root-cert -n "$ns" -o json 2>/dev/null)
+    if [ -z "$CM_JSON" ]; then
+        warn "ConfigMap 'istio-ca-root-cert' not found in namespace ${ns} — workloads here may not be able to verify peer mTLS certs"
+        hint "Check istiod logs for distribution errors: oc logs -n <control-plane-namespace> deploy/istiod | grep -i 'root cert'"
+        continue
+    fi
+    rootcert=$(echo "$CM_JSON" | jq -r '.data["root-cert.pem"] // empty')
+    if [ -z "$rootcert" ]; then
+        fail "ConfigMap 'istio-ca-root-cert' in ${ns} exists but has no 'root-cert.pem' key"
+        hint "oc get cm istio-ca-root-cert -n ${ns} -o yaml"
+        continue
+    fi
+    if [ "$HAVE_OPENSSL" -eq 0 ]; then
+        pass "ConfigMap 'istio-ca-root-cert' is present in namespace ${ns}"
+        continue
+    fi
+    enddate=$(echo "$rootcert" | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+    if [ -z "$enddate" ]; then
+        warn "Could not parse root cert in ${ns} with openssl (malformed PEM?)"
+        hint "oc get cm istio-ca-root-cert -n ${ns} -o jsonpath='{.data.root-cert\.pem}' | openssl x509 -noout -text"
+        continue
+    fi
+    end_epoch=$(date -d "$enddate" +%s 2>/dev/null)
+    now_epoch=$(date +%s)
+    if [ -n "$end_epoch" ] && [ "$end_epoch" -lt "$now_epoch" ]; then
+        fail "Root CA cert distributed to ${ns} EXPIRED on ${enddate}"
+        hint "Rotate the CA (self-signed: restart istiod to trigger regeneration; custom CA: update the 'cacerts' secret in the control-plane namespace, then roll workloads)"
+    elif [ -n "$end_epoch" ] && [ "$end_epoch" -lt $((now_epoch + 30*24*3600)) ]; then
+        warn "Root CA cert distributed to ${ns} expires soon (${enddate})"
+        hint "Plan CA rotation now to avoid a mesh-wide mTLS outage at expiry"
+    else
+        pass "Namespace ${ns} has a valid root CA cert (istio-ca-root-cert), expires ${enddate}"
+    fi
+done
+
+TOTAL_FAILEDMOUNT=0
+for ns in "${ALL_MESH_NS[@]}"; do
+    EV_JSON=$(oc get events -n "$ns" --field-selector reason=FailedMount -o json 2>/dev/null)
+    count=$(echo "${EV_JSON:-"{}"}" | jq '.items | length' 2>/dev/null)
+    if [ "${count:-0}" -gt 0 ]; then
+        TOTAL_FAILEDMOUNT=$((TOTAL_FAILEDMOUNT + count))
+        mapfile -t EV_MSGS < <(echo "$EV_JSON" | jq -r '.items[] | "\(.involvedObject.name): \(.message)"' | sort -u)
+        for m in "${EV_MSGS[@]}"; do
+            warn "FailedMount event in namespace ${ns} — ${m}"
+        done
+        hint "oc describe pod -n ${ns} <pod-name>  # confirm the referenced Secret/ConfigMap exists and the mounting ServiceAccount can read it: oc get secret -n ${ns}"
+    fi
+done
+if [ "$TOTAL_FAILEDMOUNT" -eq 0 ]; then
+    pass "No FailedMount volume events found across ${#ALL_MESH_NS[@]} namespace(s) checked"
+fi
+fi
+
+if category_enabled "network"; then
+section "Network"
+DENY_FOUND=0
+for ns in "${ALL_MESH_NS[@]}"; do
+    NP_JSON=$(oc get networkpolicy -n "$ns" -o json 2>/dev/null)
+    mapfile -t NP_ITEMS < <(echo "${NP_JSON:-"{}"}" | jq -c \
+        '.items[]? | select(([.spec.policyTypes[]?] | index("Ingress")) != null) | select((.spec.ingress // []) | length == 0)')
+    for np in "${NP_ITEMS[@]}"; do
+        DENY_FOUND=1
+        npname=$(echo "$np" | jq -r '.metadata.name')
+        warn "Found a default-deny-all-ingress NetworkPolicy '${npname}' in namespace ${ns} — verify it explicitly allows ports 15008/15012/15017/15090/15021 and traffic from the control-plane namespace, or istiod health checks/injection callbacks/sidecar-to-sidecar traffic may be silently blocked"
+        hint "oc get networkpolicy ${npname} -n ${ns} -o yaml  # compare against Istio's required ports: https://istio.io/latest/docs/ops/deployment/requirements/"
+    done
+done
+if [ "$DENY_FOUND" -eq 0 ]; then
+    pass "No default-deny-all-ingress NetworkPolicies found in checked namespaces that could block mesh control traffic"
+fi
+
+PA_JSON=$(oc get peerauthentication -A -o json 2>/dev/null)
+DR_JSON=$(oc get destinationrule -A -o json 2>/dev/null)
+mapfile -t STRICT_MESH_PA < <(echo "${PA_JSON:-"{}"}" | jq -c --argjson ns "$CONTROL_NS_JSON" \
+    '.items[]? | select((.spec.selector // null) == null) | select(.metadata.namespace as $n | $ns | index($n) != null) | select(.spec.mtls.mode == "STRICT")')
+mapfile -t DISABLE_DR < <(echo "${DR_JSON:-"{}"}" | jq -c '.items[]? | select(.spec.trafficPolicy.tls.mode == "DISABLE")')
+
+if [ ${#STRICT_MESH_PA[@]} -gt 0 ] && [ ${#DISABLE_DR[@]} -gt 0 ]; then
+    for pa in "${STRICT_MESH_PA[@]}"; do
+        paname=$(echo "$pa" | jq -r '.metadata.name')
+        pans=$(echo "$pa" | jq -r '.metadata.namespace')
+        for dr in "${DISABLE_DR[@]}"; do
+            drname=$(echo "$dr" | jq -r '.metadata.name')
+            drns=$(echo "$dr" | jq -r '.metadata.namespace')
+            warn "Possible mTLS conflict: mesh-wide PeerAuthentication '${pans}/${paname}' enforces STRICT mTLS while DestinationRule '${drns}/${drname}' sets trafficPolicy.tls.mode=DISABLE — if they apply to the same workload(s), expect connection resets/503s. (Heuristic — selectors/hosts not cross-matched; confirm applicability before acting.)"
+            hint "oc get destinationrule ${drname} -n ${drns} -o jsonpath='{.spec.host}' ; oc get peerauthentication ${paname} -n ${pans} -o yaml. If unintended: set the DestinationRule's tls.mode to ISTIO_MUTUAL or remove it, or relax the PeerAuthentication to PERMISSIVE during migration."
+        done
+    done
+else
+    pass "No mesh-wide STRICT PeerAuthentication + DestinationRule tls.mode=DISABLE conflict pattern detected"
+fi
+
+DNS_JSON=$(oc get clusteroperator dns -o json 2>/dev/null)
+if [ -z "$DNS_JSON" ]; then
+    info "ClusterOperator 'dns' not found (unexpected on OpenShift, or insufficient RBAC) — skipping DNS check"
+else
+    dns_avail=$(cond_status "$DNS_JSON" Available)
+    dns_degraded=$(cond_status "$DNS_JSON" Degraded)
+    if [ "$dns_avail" == "True" ] && [ "$dns_degraded" != "True" ]; then
+        pass "OpenShift DNS ClusterOperator is Available and not Degraded"
+    else
+        fail "OpenShift DNS ClusterOperator — Available=${dns_avail:-missing}, Degraded=${dns_degraded:-missing}"
+        hint "oc describe clusteroperator dns ; oc get pods -n openshift-dns  # broken cluster DNS breaks istiod and sidecar service-name resolution mesh-wide"
+        collect_describe clusteroperator dns ""
+    fi
+fi
+fi
+
+if category_enabled "gateways"; then
 section "Gateways"
 mapfile -t GW_ITEMS < <(oc get gateways.gateway.networking.k8s.io -A -o json 2>/dev/null | jq -c '.items[]?')
 for item in "${GW_ITEMS[@]}"; do
@@ -329,7 +596,9 @@ LEGACY_GW_COUNT=$(oc get gateways.networking.istio.io -A -o json 2>/dev/null | j
 if [ "${LEGACY_GW_COUNT:-0}" -gt 0 ]; then
     pass "Found ${LEGACY_GW_COUNT} legacy Istio Gateway(s) (networking.istio.io) configured"
 fi
+fi
 
+if category_enabled "observability"; then
 section "Observability add-ons (optional)"
 declare -a OBS_NAMESPACES=()
 if oc get crd kialis.kiali.io >/dev/null 2>&1; then
@@ -410,7 +679,9 @@ mapfile -t UNIQUE_OBS_NS < <(dedup_array "${OBS_NAMESPACES[@]}")
 for ns in "${UNIQUE_OBS_NS[@]}"; do
     check_pods_ready "$ns"
 done
+fi
 
+if category_enabled "proxy-sync"; then
 section "Data plane proxy sync"
 mapfile -t ISTIOD_PODS < <(for ns in "${UNIQUE_CONTROL_NS[@]}"; do oc get pod -n "$ns" -l app=istiod -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' 2>/dev/null; done)
 if command -v istioctl >/dev/null 2>&1; then
@@ -451,7 +722,9 @@ else
         fi
     fi
 fi
+fi
 
+if category_enabled "config-analysis"; then
 section "Config analysis"
 if command -v istioctl >/dev/null 2>&1; then
     ANALYZE_OUT=$(istioctl analyze -A 2>&1)
@@ -470,6 +743,7 @@ else
     else
         warn "istioctl not found locally — skipping config analysis. Check the OpenShift console's 'Command line tools' page for an istioctl download (OSSM 3.5+), or the Red Hat OSSM documentation."
     fi
+fi
 fi
 
 section "Summary"

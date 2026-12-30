@@ -506,10 +506,19 @@ echo "https://${KIALI_HOST}"
 
 ### Run the diagnostic script
 
-`./scripts/doctor.sh` is a general-purpose OSSM3 diagnostic tool — it isn't tied to this demo's specific resource names. It discovers whatever `Istio`/`IstioCNI`/`ZTunnel` control planes exist on the cluster (any name/namespace, sidecar or ambient, including multiple revisions mid canary-upgrade), finds mesh-member namespaces by label, checks Gateways, and treats Kiali/Tempo/OpenTelemetry as optional add-ons it only checks if their CRDs are present. It also validates proxy sync status and (if `istioctl` is installed) runs `istioctl analyze`.
+`./scripts/doctor.sh` is a general-purpose OSSM3 diagnostic tool — it isn't tied to this demo's specific resource names, so it works against any OSSM3 cluster. It discovers whatever `Istio`/`IstioCNI`/`ZTunnel` control planes exist (any name/namespace, sidecar or ambient, including multiple revisions mid canary-upgrade), finds mesh-member namespaces by label, and checks Gateways. Beyond basic health, it covers three common troubleshooting categories:
+
+- **Service Discovery** — istiod Service/Endpoints reachability, and admission webhook health (caBundle presence, and whether the webhook's target Service has live endpoints — a webhook with `failurePolicy: Fail` pointing at a dead istiod blocks pod admission cluster-wide).
+- **Secret Mounting & Certificates** — CA secret presence (self-signed or custom), root cert (`istio-ca-root-cert`) distribution and expiry across mesh-member namespaces, and a generic scan for `FailedMount` volume events.
+- **Network** — default-deny-all-ingress NetworkPolicies that could block control-plane traffic, a heuristic for STRICT mTLS vs. `DestinationRule` TLS-disable conflicts, and OpenShift DNS health.
+
+It also treats Kiali/Tempo/OpenTelemetry as optional add-ons (only checked if their CRDs are present), validates proxy sync status, and (if `istioctl` is installed) runs `istioctl analyze`. Every warning/failure that has an actionable next step prints a `->` hint with the specific `oc`/diagnostic command to run — these are suggestions only, never executed automatically.
 
 ```bash
 ./scripts/doctor.sh
+# or scope to specific categories, e.g. for a support engineer chasing a network issue:
+./scripts/doctor.sh --only network
+# categories: service-discovery, secrets, network, gateways, observability, proxy-sync, config-analysis
 ```
 
 It prints a pass/warn/fail report and saves a support bundle (describe/logs for anything failing) under `./doctor-reports/`. If `istioctl` isn't installed locally, config analysis and proxy-status fall back to the istiod debug API directly, with a pointer to the in-cluster `ConsoleCLIDownload` (available from OSSM 3.5+) or the Red Hat OSSM docs for installing it.
